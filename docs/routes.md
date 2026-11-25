@@ -50,3 +50,24 @@ When the body is forwarded unchanged (no `body` transform), the standard webhook
 | `command` | yes      | The command and its arguments, as a YAML array. |
 
 The raw webhook body is piped to the command's stdin, `HOOKMUX_ROUTE` is set to the route name in its environment, and a non-zero exit code is logged as an error.
+
+## Secrets from the environment or files
+
+Any string value can be loaded from an environment variable with the `!env` tag, or from a file with the `!file` tag, so secrets don't have to be stored in the config file (for example, they can be kept in a SOPS-encrypted env file or mounted as container secrets).
+
+```yaml
+routes:
+  - name: github-pushes
+    verify:
+      type: github
+      secret: !env GITHUB_WEBHOOK_SECRET
+    forward:
+      - url: https://ci.example.com/hooks/github
+        headers:
+          X-Webhook-Token: !file /run/secrets/ci-token
+```
+
+- `!env NAME` uses the value of environment variable `NAME`. An unset variable is a config error; a variable set to an empty string is allowed.
+- `!file PATH` uses the file's contents with trailing newlines removed. Relative paths are resolved against the directory containing the config file. A missing or unreadable file is a config error.
+
+Values are substituted once, when the config is loaded.

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/greboid/hookmux/internal/verify"
@@ -81,12 +82,23 @@ func Load(path string) (*Set, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read routing config: %w", err)
 	}
-	return Parse(data)
+	return parse(data, filepath.Dir(path))
 }
 
 func Parse(data []byte) (*Set, error) {
+	return parse(data, ".")
+}
+
+func parse(data []byte, baseDir string) (*Set, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse routing config: %w", err)
+	}
+	if err := resolveTags(&root, baseDir); err != nil {
+		return nil, fmt.Errorf("parse routing config: %w", err)
+	}
 	var fc fileConfig
-	if err := yaml.Unmarshal(data, &fc); err != nil {
+	if err := root.Decode(&fc); err != nil {
 		return nil, fmt.Errorf("parse routing config: %w", err)
 	}
 
@@ -274,4 +286,41 @@ func pathMatches(prefixes []string, path string) bool {
 		}
 	}
 	return false
+}
+
+func resolveTags(n *yaml.Node, baseDir string) error {
+	switch n.Tag {
+	case "!env", "!file":
+		if n.Kind != yaml.ScalarNode {
+			return fmt.Errorf("line %d: %s must be applied to a scalar", n.Line, n.Tag)
+		}
+		name := strings.TrimSpace(n.Value)
+		if name == "" {
+			return fmt.Errorf("line %d: %s has no argument", n.Line, n.Tag)
+		}
+		if n.Tag == "!env" {
+			v, ok := os.LookupEnv(name)
+			if !ok {
+				return fmt.Errorf("line %d: environment variable %s is not set", n.Line, name)
+			}
+			n.Value = v
+		} else {
+			if !filepath.IsAbs(name) {
+				name = filepath.Join(baseDir, name)
+			}
+			b, err := os.ReadFile(name)
+			if err != nil {
+				return fmt.Errorf("line %d: %w", n.Line, err)
+			}
+			n.Value = strings.TrimRight(string(b), "\r\n")
+		}
+		n.Tag = "!!str"
+		n.Style = 0
+	}
+	for _, c := range n.Content {
+		if err := resolveTags(c, baseDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }

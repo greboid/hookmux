@@ -587,3 +587,62 @@ func routeNames(matches []*Match) []string {
 	}
 	return names
 }
+
+func TestSecretTags(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte("file-token\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	t.Setenv("HOOKMUX_TEST_SECRET", "env-secret")
+
+	config := `
+routes:
+  - name: tagged
+    verify:
+      type: github
+      secret: !env HOOKMUX_TEST_SECRET
+    forward:
+      - url: https://example.com/hook
+        headers:
+          X-Token: !file token
+`
+	path := filepath.Join(dir, "routes.yml")
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	set, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	r := set.routes[0].route
+	if r.Verify.Secret != "env-secret" {
+		t.Errorf("secret = %q, want env-secret", r.Verify.Secret)
+	}
+	if got := r.Forward[0].Headers["X-Token"]; got != "file-token" {
+		t.Errorf("X-Token = %q, want file-token", got)
+	}
+}
+
+func TestSecretTagErrors(t *testing.T) {
+	tests := map[string]string{
+		"unset env":      `secret: !env HOOKMUX_TEST_DEFINITELY_UNSET`,
+		"missing file":   `secret: !file /nonexistent/hookmux-secret`,
+		"empty argument": `secret: !env ""`,
+		"non-scalar":     `secret: !env [a, b]`,
+	}
+	for name, field := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := `
+routes:
+  - name: bad
+    verify:
+      type: github
+      ` + field + `
+    noop: true
+`
+			if _, err := Parse([]byte(config)); err == nil {
+				t.Error("Parse() succeeded, want error")
+			}
+		})
+	}
+}
