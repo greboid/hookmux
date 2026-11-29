@@ -83,7 +83,7 @@ func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.recorder.Record(r, body, names)
 	if len(matches) == 0 {
-		slog.Warn("No routes matched webhook",
+		slog.Info("No routes matched webhook",
 			"method", r.Method,
 			"remote", r.RemoteAddr,
 			"bytes", len(body),
@@ -215,7 +215,7 @@ func (d *Dispatcher) doForward(m *routes.Match, i int, f routes.Forward, orig *h
 			"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
 		return
 	}
-	slog.Info("Forwarded webhook",
+	slog.Debug("Forwarded webhook",
 		"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
 }
 
@@ -245,10 +245,10 @@ func (d *Dispatcher) doExec(m *routes.Match, e routes.Exec, body []byte) {
 		return
 	}
 	if len(out) > 0 {
-		slog.Info("Command output",
+		slog.Debug("Command output",
 			"route", m.Route.Name, "command", name, "output", strings.TrimSpace(string(out)))
 	}
-	slog.Info("Executed command", "route", m.Route.Name, "command", name, "duration", time.Since(start))
+	slog.Debug("Executed command", "route", m.Route.Name, "command", name, "duration", time.Since(start))
 }
 
 func (d *Dispatcher) Shutdown(ctx context.Context) error {

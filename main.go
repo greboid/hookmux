@@ -74,7 +74,7 @@ func newHandler(routeSet *routes.Set, dispatcher *server.Dispatcher, recorder *r
 		})),
 		middleware.StripTrailingSlashes(),
 		middleware.TextLog(middleware.WithTextLogSink(func(line string) {
-			slog.Info("request", "log", line)
+			slog.Debug("request", "log", line)
 		})),
 	))(mux)
 }

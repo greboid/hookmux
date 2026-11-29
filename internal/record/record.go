@@ -100,5 +100,5 @@ func (r *Recorder) Record(req *http.Request, body []byte, matched []string) {
 		slog.Error("Unable to write recorded payload", "path", path, "error", err)
 		return
 	}
-	slog.Info("Recorded payload", "path", path, "matched", len(matched))
+	slog.Debug("Recorded payload", "path", path, "matched", len(matched))
 }

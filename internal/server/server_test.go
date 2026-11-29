@@ -740,7 +740,7 @@ routes:
 
 func TestExecLogsCommandOutput(t *testing.T) {
 	var buf bytes.Buffer
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() {
 		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	})
