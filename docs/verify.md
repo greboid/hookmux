@@ -1,6 +1,8 @@
 # Verifying webhooks
 
-A route can require proof that the webhook came from the real sender. Give it a `verify` block and the route only matches requests whose signature validates against the configured secret; failed or missing signatures are logged and the route is skipped (the sender still receives a `202`). A route can have both a `match` expression and a `verify` block — both must pass.
+A route can require proof that the webhook came from the real sender. Give it a `verify` block and the route only matches requests whose signature validates against the configured secret; the route is skipped on failure (the sender still receives a `202`). Invalid signatures are logged as warnings; missing signature headers are logged at debug, as they usually mean the request was meant for another route. A route can have both a `match` expression and a `verify` block — both must pass.
+
+Verification runs before the `match` expression, against every route the request's path allows. When senders with different signature schemes post to one hookmux, give each set of routes its own `matchpath` so a request is only verified by the routes meant for it.
 
 ```yaml
 routes:
