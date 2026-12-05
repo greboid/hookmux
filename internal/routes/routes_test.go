@@ -448,6 +448,38 @@ routes:
 	}
 }
 
+func TestVerifyFailureLogLevel(t *testing.T) {
+	set := parseConfig(t, `
+routes:
+  - name: verified
+    verify:
+      type: github
+      secret: hunter2
+    exec:
+      - command: ["true"]
+`)
+
+	var buf strings.Builder
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	body := []byte(`{}`)
+
+	set.Matches(httptest.NewRequest(http.MethodPost, "/", nil), body, map[string]any{}, true)
+	if !strings.Contains(buf.String(), "level=DEBUG") {
+		t.Errorf("missing signature logged %q, want DEBUG", buf.String())
+	}
+
+	buf.Reset()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("00", sha256.Size))
+	set.Matches(req, body, map[string]any{}, true)
+	if !strings.Contains(buf.String(), "level=WARN") {
+		t.Errorf("signature mismatch logged %q, want WARN", buf.String())
+	}
+}
+
 func TestMatchPath(t *testing.T) {
 	set := parseConfig(t, `
 routes:

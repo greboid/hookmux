@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -221,7 +222,12 @@ func (s *Set) Matches(r *http.Request, body []byte, input any, jsonValid bool) [
 		}
 		if c.verify != nil {
 			if err := c.verify.Verify(r, body); err != nil {
-				slog.Warn("Webhook verification failed", "route", c.route.Name, "error", err)
+				level := slog.LevelWarn
+				// Usually a request meant for another route rather than a bad signature.
+				if errors.Is(err, verify.ErrMissingSignature) {
+					level = slog.LevelDebug
+				}
+				slog.Log(context.Background(), level, "Webhook verification failed", "route", c.route.Name, "error", err)
 				continue
 			}
 		}
