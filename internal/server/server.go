@@ -85,7 +85,9 @@ func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(matches) == 0 {
 		slog.Info("No routes matched webhook",
 			"method", r.Method,
+			"path", r.URL.Path,
 			"remote", r.RemoteAddr,
+			"user_agent", r.UserAgent(),
 			"bytes", len(body),
 			"json", jsonValid,
 		)
@@ -93,6 +95,7 @@ func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Info("Matched routes for webhook",
 			"routes", strings.Join(names, ","),
 			"method", r.Method,
+			"path", r.URL.Path,
 			"remote", r.RemoteAddr,
 			"bytes", len(body),
 		)

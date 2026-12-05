@@ -73,8 +73,16 @@ func newHandler(routeSet *routes.Set, dispatcher *server.Dispatcher, recorder *r
 				"method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr, "panic", err)
 		})),
 		middleware.StripTrailingSlashes(),
-		middleware.TextLog(middleware.WithTextLogSink(func(line string) {
-			slog.Debug("request", "log", line)
+		middleware.ObserveRequests(middleware.WithRequestObserver(func(r *http.Request, res middleware.RequestResult) {
+			slog.Debug("Handled request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", res.StatusCode,
+				"bytes", res.BytesWritten,
+				"duration", res.Duration,
+				"remote", r.RemoteAddr,
+				"user_agent", r.UserAgent(),
+			)
 		})),
 	))(mux)
 }
