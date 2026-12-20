@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -16,9 +17,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/greboid/hookmux/internal/record"
 	"github.com/greboid/hookmux/internal/routes"
+	"github.com/greboid/hookmux/internal/store"
+	"github.com/greboid/hookmux/internal/verify"
 )
+
+// maxStoredResponse caps how much of a destination's response or a command's
+// output is kept.
+const maxStoredResponse = 1024 * 1024
 
 var acceptedMethods = []string{http.MethodPost, http.MethodPut, http.MethodPatch}
 
@@ -45,12 +51,13 @@ var signatureHeaders = []string{
 type Webhook struct {
 	routes     *routes.Set
 	dispatcher *Dispatcher
-	recorder   *record.Recorder
+	store      *store.Store
 	maxBody    int64
 }
 
-func NewWebhook(rs *routes.Set, d *Dispatcher, rec *record.Recorder, maxBody int64) *Webhook {
-	return &Webhook{routes: rs, dispatcher: d, recorder: rec, maxBody: maxBody}
+// NewWebhook returns the webhook handler. A nil store disables recording.
+func NewWebhook(rs *routes.Set, d *Dispatcher, st *store.Store, maxBody int64) *Webhook {
+	return &Webhook{routes: rs, dispatcher: d, store: st, maxBody: maxBody}
 }
 
 func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,13 +82,61 @@ func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.process(r, body, h.record(r, body), 1)
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = fmt.Fprintln(w, "accepted")
+}
+
+// record stores a received webhook and returns its ID, or 0 if it was not
+// stored. Errors are only logged: recording must not break webhook handling.
+func (h *Webhook) record(r *http.Request, body []byte) int64 {
+	if h.store == nil {
+		return 0
+	}
+	id, err := h.store.Add(context.WithoutCancel(r.Context()), store.Webhook{
+		ReceivedAt: time.Now(),
+		Method:     r.Method,
+		URI:        r.URL.RequestURI(),
+		Host:       r.Host,
+		Remote:     r.RemoteAddr,
+		Headers:    r.Header,
+		Body:       body,
+	})
+	if err != nil {
+		slog.Error("Unable to store webhook", "error", err)
+		return 0
+	}
+	return id
+}
+
+// Retry matches a stored webhook against the current routes and runs the
+// actions of every route that matches.
+func (h *Webhook) Retry(ctx context.Context, id int64) error {
+	// Once the attempt is marked as running it has to be finished.
+	ctx = context.WithoutCancel(ctx)
+	stored, err := h.store.Retry(ctx, id)
+	if err != nil {
+		return err
+	}
+	u, err := url.ParseRequestURI(stored.URI)
+	if err != nil {
+		h.finish(id, stored.Attempt, store.StatusFail, nil, nil)
+		return fmt.Errorf("rebuild request: %w", err)
+	}
+	r := &http.Request{Method: stored.Method, URL: u, Host: stored.Host, RemoteAddr: stored.Remote, Header: stored.Headers}
+	h.process(r.WithContext(verify.WithReceivedAt(ctx, stored.ReceivedAt)), stored.Body, id, stored.Attempt)
+	return nil
+}
+
+func (h *Webhook) process(r *http.Request, body []byte, id int64, attempt int) {
 	input, jsonValid := parseJSON(body)
 	matches := h.routes.Matches(r, body, input, jsonValid)
 	names := make([]string, len(matches))
 	for i, m := range matches {
 		names[i] = m.Route.Name
 	}
-	h.recorder.Record(r, body, names)
 	if len(matches) == 0 {
 		slog.Info("No routes matched webhook",
 			"method", r.Method,
@@ -101,18 +156,26 @@ func (h *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	for _, m := range matches {
-		for i := range m.Route.Forward {
-			h.dispatcher.Forward(m, i, r, body, input)
-		}
-		for i := range m.Route.Exec {
-			h.dispatcher.Exec(m, i, body)
-		}
+	if len(matches) == 0 {
+		h.finish(id, attempt, store.StatusUnknown, nil, nil)
+		return
 	}
+	h.dispatcher.Run(matches, r, body, input, func(deliveries []store.Delivery) {
+		status := store.StatusSuccess
+		if slices.ContainsFunc(deliveries, store.Delivery.Failed) {
+			status = store.StatusFail
+		}
+		h.finish(id, attempt, status, names, deliveries)
+	})
+}
 
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusAccepted)
-	_, _ = fmt.Fprintln(w, "accepted")
+func (h *Webhook) finish(id int64, attempt int, status store.Status, names []string, deliveries []store.Delivery) {
+	if id == 0 {
+		return
+	}
+	if err := h.store.Finish(context.Background(), id, attempt, status, names, deliveries); err != nil {
+		slog.Error("Unable to store webhook outcome", "id", id, "error", err)
+	}
 }
 
 func parseJSON(body []byte) (any, bool) {
@@ -144,31 +207,55 @@ func NewDispatcher(timeout time.Duration, client *http.Client) *Dispatcher {
 	}
 }
 
-func (d *Dispatcher) Forward(m *routes.Match, i int, orig *http.Request, body []byte, input any) {
-	f := m.Route.Forward[i]
+// Run starts every action of the matched routes concurrently and calls done
+// with their outcomes, in configuration order, once all have finished.
+func (d *Dispatcher) Run(matches []*routes.Match, orig *http.Request, body []byte, input any, done func([]store.Delivery)) {
+	var actions []func() store.Delivery
+	for _, m := range matches {
+		for i := range m.Route.Forward {
+			actions = append(actions, func() store.Delivery { return d.doForward(m, i, orig, body, input) })
+		}
+		for _, e := range m.Route.Exec {
+			actions = append(actions, func() store.Delivery { return d.doExec(m, e, body) })
+		}
+	}
 	d.wg.Go(func() {
-		d.doForward(m, i, f, orig, body, input)
+		deliveries := make([]store.Delivery, len(actions))
+		var wg sync.WaitGroup
+		for i, action := range actions {
+			wg.Go(func() { deliveries[i] = action() })
+		}
+		wg.Wait()
+		done(deliveries)
 	})
 }
 
-func (d *Dispatcher) doForward(m *routes.Match, i int, f routes.Forward, orig *http.Request, body []byte, input any) {
+func (d *Dispatcher) doForward(m *routes.Match, i int, orig *http.Request, body []byte, input any) (out store.Delivery) {
+	f := m.Route.Forward[i]
 	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
 	defer cancel()
 
-	payload, err := m.RenderBody(i, body, input)
-	if err != nil {
-		slog.Error("Unable to render forwarded body", "route", m.Route.Name, "url", f.URL, "error", err)
-		return
-	}
-
+	start := time.Now()
 	method := strings.ToUpper(strings.TrimSpace(f.Method))
 	if method == "" {
 		method = http.MethodPost
 	}
+	out = store.Delivery{Route: m.Route.Name, Kind: store.KindForward, Method: method, Target: f.URL, StartedAt: start}
+	defer func() { out.Duration = time.Since(start) }()
+
+	payload, err := m.RenderBody(i, body, input)
+	if err != nil {
+		out.Error = err.Error()
+		slog.Error("Unable to render forwarded body", "route", m.Route.Name, "url", f.URL, "error", err)
+		return out
+	}
+	out.RequestBody = payload
+
 	req, err := http.NewRequestWithContext(ctx, method, f.URL, bytes.NewReader(payload))
 	if err != nil {
+		out.Error = err.Error()
 		slog.Error("Unable to build forward request", "route", m.Route.Name, "url", f.URL, "error", err)
-		return
+		return out
 	}
 	req.ContentLength = int64(len(payload))
 	req.Header.Set("User-Agent", "hookmux")
@@ -201,35 +288,43 @@ func (d *Dispatcher) doForward(m *routes.Match, i int, f routes.Forward, orig *h
 		req.Header.Set(k, v)
 	}
 
-	start := time.Now()
+	out.RequestHeaders = req.Header
+
 	resp, err := d.client.Do(req)
 	if err != nil {
+		out.Error = err.Error()
 		slog.Error("Forward failed", "route", m.Route.Name, "url", f.URL, "error", err)
-		return
+		return out
 	}
 	defer func(body io.ReadCloser) {
 		if err := body.Close(); err != nil {
 			slog.Error("Unable to close reader whilst forwarding request", "error", err)
 		}
 	}(resp.Body)
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStoredResponse+1))
 	_, _ = io.Copy(io.Discard, resp.Body)
+	out.ResponseStatus, out.ResponseHeaders = resp.StatusCode, resp.Header
+	out.ResponseBody, out.ResponseTruncated = truncate(respBody)
+	out.ResponseTruncated = out.ResponseTruncated || readErr != nil
 	if resp.StatusCode >= http.StatusBadRequest {
+		out.Error = "destination responded " + resp.Status
 		slog.Error("Forward rejected by destination",
 			"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
-		return
+		return out
 	}
 	slog.Debug("Forwarded webhook",
 		"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
+	return out
 }
 
-func (d *Dispatcher) Exec(m *routes.Match, i int, body []byte) {
-	e := m.Route.Exec[i]
-	d.wg.Go(func() {
-		d.doExec(m, e, body)
-	})
+func truncate(b []byte) ([]byte, bool) {
+	if len(b) > maxStoredResponse {
+		return b[:maxStoredResponse], true
+	}
+	return b, false
 }
 
-func (d *Dispatcher) doExec(m *routes.Match, e routes.Exec, body []byte) {
+func (d *Dispatcher) doExec(m *routes.Match, e routes.Exec, body []byte) store.Delivery {
 	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
 	defer cancel()
 
@@ -241,17 +336,29 @@ func (d *Dispatcher) doExec(m *routes.Match, e routes.Exec, body []byte) {
 
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
+	result := store.Delivery{
+		Route:          m.Route.Name,
+		Kind:           store.KindExec,
+		Target:         strings.Join(e.Command, " "),
+		RequestBody:    body,
+		ResponseStatus: cmd.ProcessState.ExitCode(),
+		StartedAt:      start,
+		Duration:       time.Since(start),
+	}
+	result.ResponseBody, result.ResponseTruncated = truncate(out)
 	if err != nil {
+		result.Error = err.Error()
 		slog.Error("Command failed",
 			"route", m.Route.Name, "command", name, "error", err,
 			"output", strings.TrimSpace(string(out)), "duration", time.Since(start))
-		return
+		return result
 	}
 	if len(out) > 0 {
 		slog.Debug("Command output",
 			"route", m.Route.Name, "command", name, "output", strings.TrimSpace(string(out)))
 	}
 	slog.Debug("Executed command", "route", m.Route.Name, "command", name, "duration", time.Since(start))
+	return result
 }
 
 func (d *Dispatcher) Shutdown(ctx context.Context) error {

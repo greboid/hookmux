@@ -2,6 +2,7 @@
 package verify
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -180,7 +181,7 @@ func (v stripeVerifier) Verify(r *http.Request, body []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: bad timestamp %q", ErrMalformed, timestamp)
 	}
-	if !withinTolerance(ts) {
+	if !withinTolerance(r, ts) {
 		return ErrStale
 	}
 	mac := hmac.New(sha256.New, v.secret)
@@ -210,7 +211,7 @@ func (v slackVerifier) Verify(r *http.Request, body []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: bad timestamp %q", ErrMalformed, ts)
 	}
-	if !withinTolerance(seconds) {
+	if !withinTolerance(r, seconds) {
 		return ErrStale
 	}
 	mac := hmac.New(sha256.New, v.secret)
@@ -280,7 +281,7 @@ func (v standardVerifier) Verify(r *http.Request, body []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: bad timestamp %q", ErrMalformed, ts)
 	}
-	if !withinTolerance(seconds) {
+	if !withinTolerance(r, seconds) {
 		return ErrStale
 	}
 	mac := hmac.New(sha256.New, v.secret)
@@ -423,8 +424,20 @@ func decodeBase64(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-func withinTolerance(unixSeconds int64) bool {
-	delta := time.Since(time.Unix(unixSeconds, 0))
+type receivedAtKey struct{}
+
+// WithReceivedAt makes timestamp checks relative to when the request was
+// first received, so that stored webhooks can be verified again later.
+func WithReceivedAt(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, receivedAtKey{}, t)
+}
+
+func withinTolerance(r *http.Request, unixSeconds int64) bool {
+	received, ok := r.Context().Value(receivedAtKey{}).(time.Time)
+	if !ok {
+		received = time.Now()
+	}
+	delta := received.Sub(time.Unix(unixSeconds, 0))
 	if delta < 0 {
 		delta = -delta
 	}

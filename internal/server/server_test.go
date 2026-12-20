@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,8 +20,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/greboid/hookmux/internal/record"
 	"github.com/greboid/hookmux/internal/routes"
+	"github.com/greboid/hookmux/internal/store"
+	"github.com/greboid/hookmux/internal/store/storetest"
 )
 
 func TestMain(m *testing.M) {
@@ -937,93 +937,90 @@ routes:
 	h.dispatcher.Shutdown(context.Background())
 }
 
-func TestRecordPayloads(t *testing.T) {
-	config := `
+func TestRetry(t *testing.T) {
+	var broken atomic.Bool
+	broken.Store(true)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if broken.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	t.Cleanup(target.Close)
+	st := storetest.Open(t)
+
+	d := NewDispatcher(5*time.Second, nil)
+	newWebhook := func(event string) *Webhook {
+		set, err := routes.Parse([]byte(`
 routes:
-  - name: pushes
-    match: '.event == "push"'
-    forward:
-      - url: http://target
-`
-	// Recording happens synchronously inside ServeHTTP, so the files exist
-	// once the POST returns.
-	listDir := func(t *testing.T, dir string) []string {
-		t.Helper()
-		entries, err := os.ReadDir(dir)
+  - name: hooks
+    matchpath: //odd
+    match: '.event == "` + event + `"'
+    verify: {type: slack, secret: hunter2}
+    forward: [{url: ` + target.URL + `}]
+    exec: [{command: ["cat"]}]
+`))
 		if err != nil {
-			t.Fatalf("ReadDir error = %v", err)
+			t.Fatalf("routes.Parse() error = %v", err)
 		}
-		names := make([]string, len(entries))
-		for i, e := range entries {
-			names[i] = e.Name()
-		}
-		return names
+		return NewWebhook(set, d, st, 1024*1024)
 	}
-	readEntry := func(t *testing.T, dir, name string) record.Entry {
+	check := func(wantStatus store.Status, wantAttempt, wantDeliveries int) {
 		t.Helper()
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatalf("ReadFile error = %v", err)
+		if err := d.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Shutdown() error = %v", err)
 		}
-		var e record.Entry
-		if err := json.Unmarshal(data, &e); err != nil {
-			t.Fatalf("recorded file is not valid JSON: %v", err)
+		w, err := st.Get(t.Context(), 1)
+		if err != nil || w.Status != wantStatus || w.Attempt != wantAttempt || w.Running {
+			t.Fatalf("webhook = %+v, %v; want %s at attempt %d", w, err, wantStatus, wantAttempt)
 		}
-		return e
+		if ds, err := st.Deliveries(t.Context(), 1); err != nil || len(ds) != wantDeliveries {
+			t.Fatalf("deliveries = %+v, %v; want %d", ds, err, wantDeliveries)
+		}
 	}
 
-	t.Run("unhandled only", func(t *testing.T) {
-		h := newHarness(t, config)
-		dir := t.TempDir()
-		rec, err := record.New(dir, record.ModeUnhandled)
+	// Received an hour ago, so its signature is only valid for that time.
+	received := time.Now().Add(-time.Hour)
+	body := `{"event":"push"}`
+	ts := fmt.Sprint(received.Unix())
+	mac := hmac.New(sha256.New, []byte("hunter2"))
+	mac.Write([]byte("v0:" + ts + ":" + body))
+	if _, err := st.Add(t.Context(), store.Webhook{ReceivedAt: received, Method: http.MethodPost, URI: "//odd/path", Remote: "192.0.2.1:1",
+		Headers: http.Header{
+			"X-Slack-Request-Timestamp": {ts},
+			"X-Slack-Signature":         {"v0=" + hex.EncodeToString(mac.Sum(nil))},
+		}, Body: []byte(body)}); err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if err := st.Finish(t.Context(), 1, 1, store.StatusUnknown, nil, nil); err != nil {
+		t.Fatalf("Finish() error = %v", err)
+	}
+
+	for _, step := range []struct {
+		event      string
+		broken     bool
+		status     store.Status
+		deliveries int
+	}{
+		{"other", true, store.StatusUnknown, 0},
+		{"push", true, store.StatusFail, 2},
+		{"push", false, store.StatusSuccess, 4},
+	} {
+		w, err := st.Get(t.Context(), 1)
 		if err != nil {
-			t.Fatalf("record.New() error = %v", err)
+			t.Fatalf("Get() error = %v", err)
 		}
-		h.handler.recorder = rec
-
-		post(t, h.handler, "/webhook", "application/json", `{"event":"push"}`)
-		post(t, h.handler, "/webhook", "application/json", `{"event":"issues"}`)
-
-		names := listDir(t, dir)
-		if len(names) != 1 {
-			t.Fatalf("recorded %d files, want 1 (only the unmatched payload)", len(names))
+		broken.Store(step.broken)
+		if err := newWebhook(step.event).Retry(t.Context(), 1); err != nil {
+			t.Fatalf("Retry() error = %v", err)
 		}
-		e := readEntry(t, dir, names[0])
-		if len(e.Matched) != 0 {
-			t.Errorf("matched = %v, want none", e.Matched)
-		}
-		if e.Body != `{"event":"issues"}` {
-			t.Errorf("body = %q, want the unmatched payload", e.Body)
-		}
-	})
+		check(step.status, w.Attempt+1, step.deliveries)
+	}
 
-	t.Run("all", func(t *testing.T) {
-		h := newHarness(t, config)
-		dir := t.TempDir()
-		rec, err := record.New(dir, record.ModeAll)
-		if err != nil {
-			t.Fatalf("record.New() error = %v", err)
-		}
-		h.handler.recorder = rec
-
-		post(t, h.handler, "/webhook", "application/json", `{"event":"push"}`)
-		post(t, h.handler, "/webhook", "application/json", `{"event":"issues"}`)
-
-		names := listDir(t, dir)
-		if len(names) != 2 {
-			t.Fatalf("recorded %d files, want 2", len(names))
-		}
-	})
-
-	t.Run("disabled", func(t *testing.T) {
-		h := newHarness(t, config)
-		dir := t.TempDir()
-
-		post(t, h.handler, "/webhook", "application/json", `{"event":"push"}`)
-		post(t, h.handler, "/webhook", "application/json", `{"event":"issues"}`)
-
-		if names := listDir(t, dir); len(names) != 0 {
-			t.Errorf("recorded %d files with no recorder attached, want 0", len(names))
-		}
-	})
+	ds, _ := st.Deliveries(t.Context(), 1)
+	if ds[0].ResponseStatus != http.StatusOK || ds[0].RequestHeaders.Get("X-Hookmux-Route") != "hooks" || string(ds[0].RequestBody) != body {
+		t.Errorf("forward delivery = %+v", ds[0])
+	}
+	if ds[1].Kind != store.KindExec || string(ds[1].ResponseBody) != body {
+		t.Errorf("exec delivery = %+v", ds[1])
+	}
 }

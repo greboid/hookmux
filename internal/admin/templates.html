@@ -1,0 +1,82 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/admin/style.css">
+<title>hookmux</title>
+{{end}}
+
+{{define "header"}}</head>
+<body>
+<header>
+<h1><a href="/admin">hookmux</a></h1>
+<form method="post" action="/admin/logout">{{.User}} <button>Log out</button></form>
+</header>
+{{end}}
+
+{{define "list"}}{{template "head"}}{{template "header" .}}
+<nav>
+<a href="/admin"{{if not .Status}} aria-current="page"{{end}}>all</a>
+{{range .Statuses}}<a href="/admin?status={{.}}"{{if eq . $.Status}} aria-current="page"{{end}}>{{.}}</a>
+{{end}}</nav>
+{{if .Webhooks}}<div class="scroll"><table>
+<thead><tr><th>Received</th><th>Status</th><th>Request</th><th>Routes</th><th>From</th></tr></thead>
+<tbody>
+{{range .Webhooks}}<tr>
+<td class="nowrap"><a href="/admin/webhooks/{{.ID}}">{{time .ReceivedAt}}</a></td>
+<td class="nowrap"><span class="status {{.Status}}">{{.Status}}</span>{{if .Running}} retrying{{end}}</td>
+<td>{{.Method}} {{.URI}}</td>
+<td>{{routes .Routes}}</td>
+<td>{{.Remote}}</td>
+</tr>
+{{end}}</tbody>
+</table></div>
+{{if .Older}}<p><a href="/admin?{{if .Status}}status={{.Status}}&amp;{{end}}before={{.Older}}">Older</a></p>{{end}}
+{{else}}<p class="muted">No webhooks.</p>{{end}}
+</body>
+</html>
+{{end}}
+
+{{define "show"}}{{template "head"}}{{if .Webhook.Running}}<meta http-equiv="refresh" content="2">
+{{end}}{{template "header" .}}
+{{with .Webhook}}
+<h2>{{.Method}} {{.URI}}</h2>
+<p>{{if .Running}}Running, attempt {{.Attempt}}{{else}}<span class="status {{.Status}}">{{.Status}}</span>{{end}}
+<span class="muted">received {{time .ReceivedAt}} from {{.Remote}}{{if .Routes}}, matched {{routes .Routes}}{{end}}</span></p>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if not .Running}}<form method="post" action="/admin/webhooks/{{.ID}}/retry"><button>Retry</button> <span class="muted">Runs every action of every route that matches now, including ones that already succeeded.</span></form>{{end}}
+<h3>Incoming request</h3>
+<h4>Headers</h4>
+<pre>Host: {{.Host}}
+{{headers .Headers}}</pre>
+<h4>Body</h4>
+{{template "body" .Body}}
+{{end}}
+{{range .Deliveries}}
+<section>
+<h3>{{if .Route}}{{.Route}}{{else}}(unnamed){{end}}: {{.Kind}} {{.Method}} {{.Target}}</h3>
+<p><span class="status {{if .Failed}}fail{{else}}success{{end}}">{{if .Failed}}fail{{else}}success{{end}}</span>
+<span class="muted">attempt {{.Attempt}}, {{time .StartedAt}}, took {{duration .Duration}}</span></p>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if eq .Kind "exec"}}<h4>Input</h4>
+{{template "body" .RequestBody}}
+<h4>Output (exit code {{.ResponseStatus}})</h4>
+{{template "body" .ResponseBody}}
+{{else}}<h4>Request headers</h4>
+<pre>{{headers .RequestHeaders}}</pre>
+<h4>Request body</h4>
+{{template "body" .RequestBody}}
+{{if .ResponseStatus}}<h4>Response headers (status {{.ResponseStatus}})</h4>
+<pre>{{headers .ResponseHeaders}}</pre>
+<h4>Response body</h4>
+{{template "body" .ResponseBody}}
+{{end}}{{end}}{{if .ResponseTruncated}}<p class="muted">The response is incomplete: it was cut off or longer than 1 MiB.</p>{{end}}
+</section>
+{{end}}
+</body>
+</html>
+{{end}}
+
+{{define "body"}}{{if .}}<pre>{{body .}}</pre>{{else}}<p class="muted">Empty</p>{{end}}{{end}}

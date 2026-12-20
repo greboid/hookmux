@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greboid/hookmux/internal/admin"
 	"github.com/greboid/hookmux/internal/routes"
 	"github.com/greboid/hookmux/internal/server"
+	"github.com/greboid/hookmux/internal/store/storetest"
 )
 
 func TestMain(m *testing.M) {
@@ -61,7 +63,7 @@ routes:
 		t.Fatalf("routes.Parse() error = %v", err)
 	}
 
-	handler := newHandler(routeSet, server.NewDispatcher(5*time.Second, client), nil, 64*1024)
+	handler := newHandler(routeSet, server.NewDispatcher(5*time.Second, client), nil, nil, 64*1024)
 
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -179,4 +181,40 @@ routes:
 			t.Errorf("status = %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
 		}
 	})
+}
+
+func TestAdminRouting(t *testing.T) {
+	routeSet, err := routes.Parse([]byte(`{routes: [{noop: true}]}`))
+	if err != nil {
+		t.Fatalf("routes.Parse() error = %v", err)
+	}
+	st := storetest.Open(t)
+	auth, err := admin.NewAuth(admin.AuthConfig{Issuer: "http://127.0.0.1:0", ClientID: "c", AllowedGroup: "g", PublicURL: "https://p"})
+	if err != nil {
+		t.Fatalf("admin.NewAuth() error = %v", err)
+	}
+	for _, tt := range []struct {
+		name, method, path string
+		auth               *admin.Auth
+		want               int
+	}{
+		{"admin page needs login", http.MethodGet, "/admin/", auth, http.StatusBadGateway},
+		{"retry needs login", http.MethodPost, "/admin/webhooks/1/retry", auth, http.StatusUnauthorized},
+		{"other POST is a webhook", http.MethodPost, "/admin/hook", auth, http.StatusAccepted},
+		{"disabled admin page", http.MethodGet, "/admin", nil, http.StatusMethodNotAllowed},
+		{"disabled retry is a webhook", http.MethodPost, "/admin/webhooks/1/retry", nil, http.StatusAccepted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dispatcher := server.NewDispatcher(time.Second, nil)
+			handler := newHandler(routeSet, dispatcher, st, tt.auth, 1024)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(tt.method, tt.path, nil))
+			if w.Code != tt.want {
+				t.Errorf("status = %d, want %d", w.Code, tt.want)
+			}
+			if err := dispatcher.Shutdown(t.Context()); err != nil {
+				t.Errorf("Shutdown() error = %v", err)
+			}
+		})
+	}
 }
