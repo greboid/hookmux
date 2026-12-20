@@ -9,7 +9,7 @@ RUN mkdir -p /rootfs/data && \
     chown -R 65532:65532 /rootfs && \
     go build -o /rootfs/usr/libexec/secret-env/hookmux .
 
-FROM alpine:3.25 AS secret-env
+FROM alpine:3.25.1 AS secret-env
 
 ARG SECRET_ENV_TAG="v0.2.0"
 
