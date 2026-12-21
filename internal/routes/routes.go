@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 type Forward struct {
 	URL     string            `yaml:"url"`
+	Fanout  bool              `yaml:"fanout"`
 	Method  string            `yaml:"method"`
 	Headers map[string]string `yaml:"headers"`
 	Body    string            `yaml:"body"`
@@ -133,6 +135,12 @@ func parse(data []byte, baseDir string) (*Set, error) {
 		for j, f := range r.Forward {
 			if f.URL == "" {
 				return nil, fmt.Errorf("route %s: forward %d has no url", label, j)
+			}
+			if f.Fanout {
+				u, err := url.Parse(f.URL)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+					return nil, fmt.Errorf("route %s: forward %d fanout requires an HTTP(S) URL with a hostname", label, j)
+				}
 			}
 			if f.Body != "" {
 				code, err := compileJQ(f.Body)

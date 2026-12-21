@@ -100,6 +100,13 @@ routes:
       - url: https://example.com/hook
         body: '{unclosed'
 `,
+		"fanout without HTTP URL": `
+routes:
+  - name: bad
+    forward:
+      - url: ftp://example.com/file
+        fanout: true
+`,
 		"forward without url": `
 routes:
   - name: bad

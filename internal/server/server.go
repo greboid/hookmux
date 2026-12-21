@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -192,9 +194,10 @@ func parseJSON(body []byte) (any, bool) {
 }
 
 type Dispatcher struct {
-	client  *http.Client
-	timeout time.Duration
-	wg      sync.WaitGroup
+	client   *http.Client
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error)
+	timeout  time.Duration
+	wg       sync.WaitGroup
 }
 
 func NewDispatcher(timeout time.Duration, client *http.Client) *Dispatcher {
@@ -202,60 +205,72 @@ func NewDispatcher(timeout time.Duration, client *http.Client) *Dispatcher {
 		client = &http.Client{}
 	}
 	return &Dispatcher{
-		client:  client,
-		timeout: timeout,
+		client:   client,
+		lookupIP: net.DefaultResolver.LookupNetIP,
+		timeout:  timeout,
 	}
 }
 
 // Run starts every action of the matched routes concurrently and calls done
 // with their outcomes, in configuration order, once all have finished.
 func (d *Dispatcher) Run(matches []*routes.Match, orig *http.Request, body []byte, input any, done func([]store.Delivery)) {
-	var actions []func() store.Delivery
+	var actions []func() []store.Delivery
 	for _, m := range matches {
 		for i := range m.Route.Forward {
-			actions = append(actions, func() store.Delivery { return d.doForward(m, i, orig, body, input) })
+			actions = append(actions, func() []store.Delivery { return d.doForwards(m, i, orig, body, input) })
 		}
 		for _, e := range m.Route.Exec {
-			actions = append(actions, func() store.Delivery { return d.doExec(m, e, body) })
+			actions = append(actions, func() []store.Delivery { return []store.Delivery{d.doExec(m, e, body)} })
 		}
 	}
 	d.wg.Go(func() {
-		deliveries := make([]store.Delivery, len(actions))
+		groups := make([][]store.Delivery, len(actions))
 		var wg sync.WaitGroup
 		for i, action := range actions {
-			wg.Go(func() { deliveries[i] = action() })
+			wg.Go(func() { groups[i] = action() })
 		}
 		wg.Wait()
-		done(deliveries)
+		done(slices.Concat(groups...))
 	})
 }
 
-func (d *Dispatcher) doForward(m *routes.Match, i int, orig *http.Request, body []byte, input any) (out store.Delivery) {
+// doForwards renders the payload once and delivers it to either the configured
+// destination or every distinct resolved address, sharing the action timeout.
+func (d *Dispatcher) doForwards(m *routes.Match, i int, orig *http.Request, body []byte, input any) []store.Delivery {
 	f := m.Route.Forward[i]
 	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
 	defer cancel()
-
-	start := time.Now()
 	method := strings.ToUpper(strings.TrimSpace(f.Method))
 	if method == "" {
 		method = http.MethodPost
 	}
-	out = store.Delivery{Route: m.Route.Name, Kind: store.KindForward, Method: method, Target: f.URL, StartedAt: start}
-	defer func() { out.Duration = time.Since(start) }()
-
+	out := store.Delivery{Route: m.Route.Name, Kind: store.KindForward, Method: method, Target: f.URL, StartedAt: time.Now()}
 	payload, err := m.RenderBody(i, body, input)
 	if err != nil {
-		out.Error = err.Error()
-		slog.Error("Unable to render forwarded body", "route", m.Route.Name, "url", f.URL, "error", err)
-		return out
+		return []store.Delivery{forwardFailure(out, fmt.Errorf("render body: %w", err))}
 	}
 	out.RequestBody = payload
+	if !f.Fanout {
+		return []store.Delivery{d.doForward(ctx, d.client, m, i, orig, out)}
+	}
+	return d.fanout(ctx, m, i, orig, out)
+}
 
-	req, err := http.NewRequestWithContext(ctx, method, f.URL, bytes.NewReader(payload))
+func forwardFailure(out store.Delivery, err error) store.Delivery {
+	out.Error = err.Error()
+	out.Duration = time.Since(out.StartedAt)
+	slog.Error("Forward failed", "route", out.Route, "url", out.Target, "error", err)
+	return out
+}
+
+func (d *Dispatcher) doForward(ctx context.Context, client *http.Client, m *routes.Match, i int, orig *http.Request, delivery store.Delivery) (out store.Delivery) {
+	out = delivery
+	f := m.Route.Forward[i]
+	defer func() { out.Duration = time.Since(out.StartedAt) }()
+	payload := out.RequestBody
+	req, err := http.NewRequestWithContext(ctx, out.Method, f.URL, bytes.NewReader(payload))
 	if err != nil {
-		out.Error = err.Error()
-		slog.Error("Unable to build forward request", "route", m.Route.Name, "url", f.URL, "error", err)
-		return out
+		return forwardFailure(out, err)
 	}
 	req.ContentLength = int64(len(payload))
 	req.Header.Set("User-Agent", "hookmux")
@@ -290,10 +305,10 @@ func (d *Dispatcher) doForward(m *routes.Match, i int, orig *http.Request, body 
 
 	out.RequestHeaders = req.Header
 
-	resp, err := d.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		out.Error = err.Error()
-		slog.Error("Forward failed", "route", m.Route.Name, "url", f.URL, "error", err)
+		slog.Error("Forward failed", "route", m.Route.Name, "url", out.Target, "error", err)
 		return out
 	}
 	defer func(body io.ReadCloser) {
@@ -309,11 +324,11 @@ func (d *Dispatcher) doForward(m *routes.Match, i int, orig *http.Request, body 
 	if resp.StatusCode >= http.StatusBadRequest {
 		out.Error = "destination responded " + resp.Status
 		slog.Error("Forward rejected by destination",
-			"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
+			"route", m.Route.Name, "url", out.Target, "status", resp.StatusCode, "duration", time.Since(out.StartedAt))
 		return out
 	}
 	slog.Debug("Forwarded webhook",
-		"route", m.Route.Name, "url", f.URL, "status", resp.StatusCode, "duration", time.Since(start))
+		"route", m.Route.Name, "url", out.Target, "status", resp.StatusCode, "duration", time.Since(out.StartedAt))
 	return out
 }
 

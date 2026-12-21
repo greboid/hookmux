@@ -35,6 +35,7 @@ Each route supports:
 | Field     | Required | Description                                                                                     |
 |-----------|----------|-------------------------------------------------------------------------------------------------|
 | `url`     | yes      | Destination URL. Both `http://` and `https://` are supported.                                    |
+| `fanout`  | no       | Resolve the URL hostname on each webhook and deliver to every distinct IP address concurrently. Defaults to `false`. |
 | `method`  | no       | HTTP method, defaults to `POST`.                                                                 |
 | `headers` | no       | Extra headers to set, e.g. authentication tokens. They override the defaults described below.    |
 | `body`    | no       | A jq expression that transforms the payload; the result is sent as JSON. Without it the raw request body is forwarded unchanged. |
@@ -42,6 +43,16 @@ Each route supports:
 Forwarded requests are `POST`ed with the original `Content-Type` (unless overridden), a `User-Agent` of `hookmux`, the caller's address in `X-Forwarded-For`, and an `X-Hookmux-Route` header naming the route.
 
 When the body is forwarded unchanged (no `body` transform), the standard webhook signature, event and delivery headers are also passed through — `X-Hub-Signature`/`X-Hub-Signature-256`/`X-GitHub-Event`/`X-GitHub-Delivery`, the `X-Forgejo-*` and `X-Gitea-*` equivalents. This lets the destination re-verify the sender's original signature; it would be invalid after a `body` transform, so in that case these headers are dropped. Configured `headers` override any passed-through header.
+
+### DNS fanout
+
+```yaml
+forward:
+  - url: https://workers.example.com/webhook
+    fanout: true
+```
+
+A fanout action resolves its hostname for each received or retried webhook. Each distinct IPv4 or IPv6 address receives the same payload and headers, with the original HTTP Host and TLS hostname preserved. Deliveries connect directly to the resolved addresses and share the configured action timeout. Redirects to a different host or port fail. An unsuccessful DNS lookup is recorded as a failed delivery. Each address has its own recorded delivery, and any failed delivery marks the webhook attempt as failed; retrying resolves the hostname again and runs all matching actions.
 
 ## Exec actions
 
