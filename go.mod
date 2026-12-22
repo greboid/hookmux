@@ -7,7 +7,7 @@ require (
 	github.com/csmith/envflag/v2 v2.0.0
 	github.com/csmith/middleware v1.5.0
 	github.com/csmith/slogflags v1.2.0
-	github.com/itchyny/gojq v0.12.20
+	github.com/itchyny/gojq v0.12.21
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/pressly/goose/v3 v3.27.3
 	golang.org/x/oauth2 v0.38.0
