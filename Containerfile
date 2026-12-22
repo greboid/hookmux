@@ -1,4 +1,4 @@
-FROM git.mouse-lake.ts.net/containers/golang:latest AS builder
+FROM git.mouse-lake.ts.net/containers/go:latest AS builder
 
 ENV CGO_ENABLED=0
 
