@@ -12,6 +12,8 @@ Hookmux stores every webhook it accepts in a database, along with what it did wi
 
 A webhook appears in the list once all its actions have finished. If hookmux stops before then, it is shown as `fail` after the restart.
 
+The list shows an event and a short description where they can be determined, from event headers (Forgejo, Gitea, GitHub, GitLab) and common JSON fields such as the repository, branch, pull request title or alert names. For bodies over 256 KiB only the headers are used.
+
 Each webhook's page shows the incoming headers and body, and for every action the outgoing headers and body and the response. For commands it shows stdin, the combined output and the exit code. At most 1 MiB of each response or output is kept.
 
 ## Retrying

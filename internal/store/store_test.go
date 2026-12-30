@@ -68,6 +68,26 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+func TestListOmitsLargeBodies(t *testing.T) {
+	s := open(t, storetest.DSN(t))
+	for _, size := range []int{10, 1024 * 1024} {
+		id, err := s.Add(t.Context(), Webhook{ReceivedAt: time.Now(), Headers: http.Header{"X-A": {"1"}}, Body: make([]byte, size)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(t.Context(), id, 1, StatusUnknown, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := s.List(t.Context(), StatusUnknown, 0, 10)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("List() = %v, %v", list, err)
+	}
+	if len(list[0].Body) != 0 || len(list[1].Body) != 10 || list[0].Headers.Get("X-A") != "1" {
+		t.Errorf("List() bodies are %d and %d bytes, headers %v", len(list[0].Body), len(list[1].Body), list[0].Headers)
+	}
+}
+
 func TestInterruptedWebhookFails(t *testing.T) {
 	path := storetest.DSN(t)
 	s := open(t, path)

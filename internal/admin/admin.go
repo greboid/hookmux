@@ -34,6 +34,7 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"body":     formatBody,
 	"headers":  formatHeaders,
 	"routes":   formatRoutes,
+	"summary":  summarise,
 	"time":     func(t time.Time) string { return t.Local().Format("2006-01-02 15:04:05 MST") },
 	"duration": func(d time.Duration) string { return d.Round(time.Millisecond).String() },
 }).Parse(templateSource))

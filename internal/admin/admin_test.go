@@ -282,7 +282,7 @@ routes:
 `)
 	a.receive(t, "/one", `{"kind":"good"}`)
 	a.receive(t, "/two", `{"kind":"bad"}`)
-	a.receive(t, "/three", `{"kind":"other"}`)
+	a.receive(t, "/three", `{"kind":"other","event":"built","title":"<b>release"}`)
 
 	for status, path := range map[string]string{"success": "/one", "fail": "/two", "unknown": "/three"} {
 		_, body, _ := a.fetch(t, "GET", "/admin?status="+status)
@@ -295,6 +295,11 @@ routes:
 	_, all, _ := a.fetch(t, "GET", "/admin")
 	if strings.Count(all, "/admin/webhooks/") != 3 {
 		t.Errorf("full list does not have 3 webhooks: %s", all)
+	}
+	for _, want := range []string{"built", "&lt;b&gt;release"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("list is missing %q: %s", want, all)
+		}
 	}
 	if code, _, _ := a.fetch(t, "GET", "/admin?status=x"); code != 400 {
 		t.Errorf("unknown status = %d; want 400", code)

@@ -149,6 +149,9 @@ func (s *Store) Finish(ctx context.Context, id int64, attempt int, status Status
 	return tx.Commit()
 }
 
+// maxListedBody keeps large bodies from being loaded for every row of a list.
+const maxListedBody = 256 * 1024
+
 const summaryColumns = `id, received_at, method, uri, host, remote, status, routes, attempt, running, error`
 
 func scanWebhook(scan func(...any) error, extra ...any) (Webhook, error) {
@@ -179,11 +182,12 @@ func (s *Store) Get(ctx context.Context, id int64) (Webhook, error) {
 	return w, json.Unmarshal([]byte(headers), &w.Headers)
 }
 
-// List returns processed webhooks, newest first, without headers and bodies.
+// List returns processed webhooks, newest first. Bodies larger than
+// maxListedBody are omitted.
 // An empty status lists all; before, if positive, limits the list to lower IDs.
 func (s *Store) List(ctx context.Context, status Status, before int64, limit int) ([]Webhook, error) {
-	query := `SELECT ` + summaryColumns + ` FROM webhooks WHERE status != ''`
-	var args []any
+	query := `SELECT ` + summaryColumns + `, headers, CASE WHEN length(body) <= ? THEN body END FROM webhooks WHERE status != ''`
+	args := []any{maxListedBody}
 	if status != "" {
 		query += ` AND status = ?`
 		args = append(args, string(status))
@@ -199,8 +203,14 @@ func (s *Store) List(ctx context.Context, status Status, before int64, limit int
 	defer func() { _ = rows.Close() }()
 	var out []Webhook
 	for rows.Next() {
-		w, err := scanWebhook(rows.Scan)
+		var headers string
+		var body []byte
+		w, err := scanWebhook(rows.Scan, &headers, &body)
 		if err != nil {
+			return nil, err
+		}
+		w.Body = body
+		if err := json.Unmarshal([]byte(headers), &w.Headers); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
