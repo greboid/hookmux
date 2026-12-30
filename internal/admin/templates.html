@@ -22,15 +22,13 @@
 {{range .Statuses}}<a href="/admin?status={{.}}"{{if eq . $.Status}} aria-current="page"{{end}}>{{.}}</a>
 {{end}}</nav>
 {{if .Webhooks}}<div class="scroll"><table>
-<thead><tr><th>Received</th><th>Status</th><th>Event</th><th>Request</th><th>Routes</th><th>From</th></tr></thead>
+<thead><tr><th>Received</th><th>Status</th><th>Event</th><th>Routes</th></tr></thead>
 <tbody>
 {{range .Webhooks}}<tr>
 <td class="nowrap"><a href="/admin/webhooks/{{.ID}}">{{time .ReceivedAt}}</a></td>
 <td class="nowrap"><span class="status {{.Status}}">{{.Status}}</span>{{if .Running}} retrying{{end}}</td>
-<td>{{with summary .}}{{.Event}}{{if .Detail}}<div class="muted">{{.Detail}}</div>{{end}}{{end}}</td>
-<td>{{.Method}} {{.URI}}</td>
+<td>{{$s := summary .}}{{if or $s.Event $s.Detail}}{{$s.Event}}{{with $s.Detail}}<div class="muted">{{.}}</div>{{end}}{{else}}{{.Method}} {{.URI}}{{end}}</td>
 <td>{{routes .Routes}}</td>
-<td>{{.Remote}}{{with .Headers.Get "User-Agent"}}<div class="muted">{{.}}</div>{{end}}</td>
 </tr>
 {{end}}</tbody>
 </table></div>
