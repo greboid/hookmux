@@ -98,6 +98,7 @@ func newHandler(routeSet *routes.Set, dispatcher *server.Dispatcher, st *store.S
 				"user_agent", r.UserAgent(),
 			)
 		})),
+		middleware.RealAddress(),
 	))(mux)
 }
 

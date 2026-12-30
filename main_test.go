@@ -116,6 +116,23 @@ routes:
 		waitForward(t)
 	})
 
+	for _, tt := range []struct{ name, remote, xff, want string }{
+		{"client behind proxy", "172.18.0.2:1234", "203.0.113.7", "203.0.113.7"},
+		{"spoofed hop before client", "172.18.0.2:1234", "198.51.100.1, 203.0.113.7", "203.0.113.7"},
+		{"header from public client is ignored", "203.0.113.7:1234", "198.51.100.1", "203.0.113.7:1234"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"event":"push"}`))
+			r.RemoteAddr = tt.remote
+			r.Header.Set("X-Forwarded-For", tt.xff)
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+			hops := strings.Split(waitForward(t).Header.Get("X-Forwarded-For"), ", ")
+			if got := hops[len(hops)-1]; got != tt.want {
+				t.Errorf("caller = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
 	t.Run("landing page", func(t *testing.T) {
 		w := do(http.MethodGet, "/", "")
 		if w.Code != http.StatusOK {
